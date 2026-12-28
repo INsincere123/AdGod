@@ -20,30 +20,30 @@ import { ExtensionsPage } from "./pages/ExtensionsPage";
 import { SettingsPage } from "./pages/SettingsPage";
 
 export function App() {
-  const [history, setHistory] = useState<PageId[]>(["home"]);
-  const [historyIdx, setHistoryIdx] = useState(0);
+  const [{ history, historyIdx }, setNavigation] = useState({
+    history: ["home"] as PageId[],
+    historyIdx: 0,
+  });
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const activePage = history[historyIdx];
 
-  const navigate = useCallback(
-    (page: PageId) => {
-      setHistory((prev) => {
-        if (prev[historyIdx] === page) return prev;
-        const sliced = prev.slice(0, historyIdx + 1);
-        return [...sliced, page];
-      });
-      setHistoryIdx((prev) => prev + 1);
-    },
-    [historyIdx]
-  );
+  const navigate = useCallback((page: PageId) => {
+    setNavigation((prev) => {
+      if (prev.history[prev.historyIdx] === page) return prev;
+      const next = [...prev.history.slice(0, prev.historyIdx + 1), page];
+      return { history: next, historyIdx: next.length - 1 };
+    });
+  }, []);
 
   const goBack = useCallback(() => {
-    setHistoryIdx((i) => Math.max(0, i - 1));
+    setNavigation((prev) => ({ ...prev, historyIdx: Math.max(0, prev.historyIdx - 1) }));
   }, []);
 
   const goForward = useCallback(() => {
-    setHistoryIdx((i) => Math.min(history.length - 1, i + 1));
-  }, [history.length]);
+    setNavigation((prev) => ({
+      ...prev, historyIdx: Math.min(prev.history.length - 1, prev.historyIdx + 1),
+    }));
+  }, []);
 
   useEffect(() => {
     const onMouseUp = (e: MouseEvent) => {

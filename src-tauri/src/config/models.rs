@@ -23,6 +23,14 @@ pub struct GeneralSettings {
     pub close_to_tray: bool,
     pub auto_update_filters_hours: u32,
     pub start_minimized: bool,
+    #[serde(default = "default_true")]
+    pub lightweight_mode: bool,
+    #[serde(default = "default_release_delay")]
+    pub release_delay_seconds: u32,
+}
+
+fn default_release_delay() -> u32 {
+    30
 }
 
 impl Default for GeneralSettings {
@@ -34,6 +42,8 @@ impl Default for GeneralSettings {
             close_to_tray: true,
             auto_update_filters_hours: 12,
             start_minimized: false,
+            lightweight_mode: true,
+            release_delay_seconds: default_release_delay(),
         }
     }
 }

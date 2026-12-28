@@ -3,6 +3,7 @@ pub mod commands;
 pub mod config;
 pub mod dns;
 pub mod engine;
+mod lightweight;
 pub mod proxy;
 pub mod state;
 pub mod system;
@@ -10,7 +11,7 @@ pub mod telemetry;
 
 use state::AppState;
 use std::time::Duration;
-use system::{win_proxy, win_window};
+use system::win_proxy;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -35,14 +36,6 @@ pub fn update_tray_visual(app: &AppHandle, protection_on: bool) {
             "AdGod — 已暂停"
         };
         let _ = tray.set_tooltip(Some(tip));
-    }
-}
-
-pub fn show_main_window(app: &AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.show();
-        let _ = win.unminimize();
-        let _ = win.set_focus();
     }
 }
 
@@ -85,23 +78,15 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(app_state)
+        .manage(lightweight::Lifecycle::default())
         .setup(move |app| {
-            // 1. Setup Windows 11 Mica & DWM rounded corners
-            if let Some(win) = app.get_webview_window("main") {
-                let settings = state_for_setup.snapshot_settings();
-                let dark_opt = match settings.general.theme {
-                    config::models::ThemeMode::Dark => Some(true),
-                    config::models::ThemeMode::Light => Some(false),
-                    config::models::ThemeMode::System => None,
-                };
-                win_window::apply_window_effects(&win, dark_opt);
-                if settings.general.start_minimized {
-                    let _ = win.hide();
-                }
-            }
+            let autostart = std::env::args_os().any(|arg| arg == "--minimized");
+            lightweight::startup(app.handle(), autostart)?;
 
             // 2. Setup System Tray
             let open_item = MenuItem::with_id(app, "open", "打开 AdGod", true, None::<&str>)?;
+            let lightweight_item =
+                MenuItem::with_id(app, "lightweight", "轻量模式", true, None::<&str>)?;
             let toggle_item =
                 MenuItem::with_id(app, "toggle", "切换全局保护", true, None::<&str>)?;
             let log_item = MenuItem::with_id(app, "log", "实时过滤日志", true, None::<&str>)?;
@@ -113,6 +98,7 @@ pub fn run() {
                 app,
                 &[
                     &open_item,
+                    &lightweight_item,
                     &toggle_item,
                     &log_item,
                     &update_item,
@@ -146,15 +132,13 @@ pub fn run() {
                         ..
                     } = event
                     {
-                        show_main_window(tray.app_handle());
+                        lightweight::open(tray.app_handle(), None);
                     }
                 })
                 .on_menu_event(|app, event| match event.id().as_ref() {
-                    "open" => show_main_window(app),
-                    "log" => {
-                        show_main_window(app);
-                        let _ = app.emit("navigate", "filtering-log");
-                    }
+                    "open" => lightweight::open(app, None),
+                    "lightweight" => lightweight::enter_now(app),
+                    "log" => lightweight::open(app, Some("filtering-log")),
                     "toggle" => {
                         let app_handle = app.clone();
                         tauri::async_runtime::spawn(async move {
@@ -280,7 +264,7 @@ pub fn run() {
                 }
             });
 
-            // 4. Batched filtering log & stats emitter (every 150ms)
+            // 6. Only stream logs and query statistics while a frontend is subscribed.
             let app_emit = app.handle().clone();
             let log_bus = state_for_setup.log_bus.clone();
             let stats_db = state_for_setup.stats_db.clone();
@@ -288,7 +272,10 @@ pub fn run() {
                 let mut tick_count: u64 = 0;
                 loop {
                     tokio::time::sleep(Duration::from_millis(150)).await;
-                    let batch = log_bus.drain_pending();
+                    let Some(batch) = log_bus.drain_pending() else {
+                        log_bus.wait_for_subscriber().await;
+                        continue;
+                    };
                     if !batch.is_empty() {
                         let _ = app_emit.emit("filtering-log-batch", &batch);
                     }
@@ -303,15 +290,14 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                let st = window.app_handle().state::<AppState>();
-                if st.snapshot_settings().general.close_to_tray {
-                    api.prevent_close();
-                    let _ = window.hide();
+            if window.label() == "main" {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    lightweight::close(window, api);
                 }
             }
         })
         .invoke_handler(tauri::generate_handler![
+            lightweight::take_navigation,
             commands::get_dashboard_state,
             commands::toggle_protection,
             commands::update_settings,
@@ -367,7 +353,13 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building AdGod application");
 
-    app.run(move |_handle, event| {
+    app.run(move |handle, event| {
+        if let RunEvent::ExitRequested {
+            code: None, ref api, ..
+        } = event
+        {
+            lightweight::on_auto_exit(handle, api);
+        }
         if let RunEvent::Exit = event {
             state_for_exit.bridge.stop();
             state_for_exit.proxy.stop();
