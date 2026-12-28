@@ -13,7 +13,7 @@ use state::AppState;
 use std::time::Duration;
 use system::win_proxy;
 use tauri::image::Image;
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 
@@ -85,8 +85,15 @@ pub fn run() {
 
             // 2. Setup System Tray
             let open_item = MenuItem::with_id(app, "open", "打开 AdGod", true, None::<&str>)?;
-            let lightweight_item =
-                MenuItem::with_id(app, "lightweight", "轻量模式", true, None::<&str>)?;
+            let lightweight_item = CheckMenuItem::with_id(
+                app,
+                "lightweight",
+                "轻量模式",
+                true,
+                app.get_webview_window("main").is_none(),
+                None::<&str>,
+            )?;
+            app.manage(lightweight::TrayIndicator(lightweight_item.clone()));
             let toggle_item =
                 MenuItem::with_id(app, "toggle", "切换全局保护", true, None::<&str>)?;
             let log_item = MenuItem::with_id(app, "log", "实时过滤日志", true, None::<&str>)?;

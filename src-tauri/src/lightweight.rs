@@ -10,6 +10,14 @@ use tauri::{
 };
 use tokio_util::sync::CancellationToken;
 
+pub(crate) struct TrayIndicator(pub tauri::menu::CheckMenuItem<tauri::Wry>);
+
+fn set_indicator(app: &AppHandle, active: bool) {
+    if let Err(err) = app.state::<TrayIndicator>().0.set_checked(active) {
+        tracing::warn!("Cannot update lightweight tray checkmark: {err}");
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Lifecycle(Mutex<WindowState>);
 
@@ -90,7 +98,10 @@ pub(crate) fn open(app: &AppHandle, page: Option<&str>) {
         let win = match handle.get_webview_window("main") {
             Some(win) => win,
             None => match create(&handle, true) {
-                Ok(win) => win,
+                Ok(win) => {
+                    set_indicator(&handle, false);
+                    win
+                }
                 Err(err) => {
                     lifecycle.0.lock().unwrap().page = None;
                     tracing::error!("Cannot rebuild AdGod window: {err}");
@@ -161,7 +172,12 @@ pub(crate) fn close(window: &Window, api: &CloseRequestApi) {
 // A one-shot tray action, independent of automatic release preferences.
 pub(crate) fn enter_now(app: &AppHandle) {
     let handle = app.clone();
-    let _ = app.run_on_main_thread(move || release(&handle, true));
+    let _ = app.run_on_main_thread(move || {
+        // Windows toggles check items before dispatching the click. Restore the
+        // actual state even on a repeated click or a failed destroy request.
+        set_indicator(&handle, handle.get_webview_window("main").is_none());
+        release(&handle, true);
+    });
 }
 
 fn release(app: &AppHandle, manual: bool) {
@@ -196,6 +212,7 @@ pub(crate) fn on_auto_exit(app: &AppHandle, api: &ExitRequestApi) {
         std::mem::take(&mut state.reopen)
     };
     app.state::<AppState>().log_bus.unsubscribe();
+    set_indicator(app, true);
     if reopen {
         let app = app.clone();
         tauri::async_runtime::spawn(async move { open(&app, None) });
