@@ -22,22 +22,22 @@ pub fn decode_body(headers: &HeaderMap, raw: &[u8]) -> Option<Vec<u8>> {
         .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_default();
 
-    let mut out = Vec::new();
     match encoding.as_str() {
-        "" | "identity" => return Some(raw.to_vec()),
-        "gzip" | "x-gzip" => {
-            GzDecoder::new(raw).read_to_end(&mut out).ok()?;
-        }
-        "deflate" => {
-            ZlibDecoder::new(raw).read_to_end(&mut out).ok()?;
-        }
-        "br" => {
-            brotli::Decompressor::new(raw, 4096)
-                .read_to_end(&mut out)
-                .ok()?;
-        }
-        _ => return None,
+        "" | "identity" => Some(raw.to_vec()),
+        "gzip" | "x-gzip" => read_decoded(GzDecoder::new(raw)),
+        "deflate" => read_decoded(ZlibDecoder::new(raw)),
+        "br" => read_decoded(brotli::Decompressor::new(raw, 4096)),
+        _ => None,
     }
+}
+
+fn read_decoded(reader: impl Read) -> Option<Vec<u8>> {
+    // 多读一个字节，区分恰好达到上限和超限。
+    let mut out = Vec::new();
+    reader
+        .take(MAX_INJECT_BYTES as u64 + 1)
+        .read_to_end(&mut out)
+        .ok()?;
     if out.len() > MAX_INJECT_BYTES {
         return None;
     }
@@ -288,6 +288,27 @@ mod tests {
     use flate2::write::GzEncoder;
     use flate2::Compression;
     use std::io::Write;
+
+    #[test]
+    fn decoded_read_stops_at_first_excess_byte() {
+        let mut reader = std::io::repeat(0).take(MAX_INJECT_BYTES as u64 + 100);
+        assert!(read_decoded(&mut reader).is_none());
+        assert_eq!(reader.limit(), 99);
+    }
+
+    #[test]
+    fn gzip_accepts_exact_limit_and_rejects_overflow() {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        for size in [MAX_INJECT_BYTES, MAX_INJECT_BYTES + 1] {
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+            encoder.write_all(&vec![b'a'; size]).unwrap();
+            let raw = encoder.finish().unwrap();
+            assert!(raw.len() < MAX_INJECT_BYTES);
+            let decoded = decode_body(&headers, &raw);
+            assert_eq!(decoded.map(|v| v.len()), (size == MAX_INJECT_BYTES).then_some(size));
+        }
+    }
 
     #[test]
     fn injects_into_plain_and_gzip_and_brotli_html() {
