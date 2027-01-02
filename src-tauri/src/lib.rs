@@ -20,7 +20,12 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 const TRAY_ACTIVE_PNG: &[u8] = include_bytes!("../icons/tray_active.png");
 const TRAY_PAUSED_PNG: &[u8] = include_bytes!("../icons/tray_paused.png");
 
+struct ProtectionIndicator(CheckMenuItem<tauri::Wry>);
+
 pub fn update_tray_visual(app: &AppHandle, protection_on: bool) {
+    if let Some(indicator) = app.try_state::<ProtectionIndicator>() {
+        let _ = indicator.0.set_checked(protection_on);
+    }
     if let Some(tray) = app.tray_by_id("adgod-tray") {
         let png = if protection_on {
             TRAY_ACTIVE_PNG
@@ -253,8 +258,17 @@ pub fn run() {
                 None::<&str>,
             )?;
             app.manage(lightweight::TrayIndicator(lightweight_item.clone()));
-            let toggle_item =
-                MenuItem::with_id(app, "toggle", "切换全局保护", true, None::<&str>)?;
+            let init_cfg = state_for_setup.snapshot_settings();
+            let initial_enabled = init_cfg.protection_enabled;
+            let toggle_item = CheckMenuItem::with_id(
+                app,
+                "toggle",
+                "全局保护",
+                true,
+                initial_enabled,
+                None::<&str>,
+            )?;
+            app.manage(ProtectionIndicator(toggle_item.clone()));
             let log_item = MenuItem::with_id(app, "log", "实时过滤日志", true, None::<&str>)?;
             let update_item =
                 MenuItem::with_id(app, "update", "检查规则更新", true, None::<&str>)?;
@@ -273,8 +287,6 @@ pub fn run() {
                 ],
             )?;
 
-            let init_cfg = state_for_setup.snapshot_settings();
-            let initial_enabled = init_cfg.protection_enabled;
             let initial_png = if initial_enabled {
                 TRAY_ACTIVE_PNG
             } else {
@@ -314,6 +326,10 @@ pub fn run() {
                                 commands::toggle_protection_shared(&app_handle, st.inner(), next_on)
                                     .await
                             {
+                                update_tray_visual(
+                                    &app_handle,
+                                    st.snapshot_settings().protection_enabled,
+                                );
                                 tracing::error!("Tray toggle failed: {err}");
                             }
                         });
