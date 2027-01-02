@@ -423,7 +423,7 @@ fn preprocess_filter_list(
             continue;
         }
         // 1. AdGuard #%#//scriptlet(...) & #@%#//scriptlet(...) -> uBO ##+js(...) / #@#+js(...)
-        if let Some(translated) = translate_adguard_scriptlet(line) {
+        if let Some(translated) = normalize_scriptlet(line) {
             out.push_str(&translated);
             out.push('\n');
             continue;
@@ -465,88 +465,83 @@ fn parse_domain_list(raw: &str) -> Vec<String> {
         .collect()
 }
 
-fn translate_adguard_scriptlet(line: &str) -> Option<String> {
-    let (sep_idx, is_exception, marker_len) = if let Some(i) = line.find("#@%#//scriptlet(") {
-        (i, true, "#@%#//scriptlet(".len())
-    } else if let Some(i) = line.find("#%#//scriptlet(") {
-        (i, false, "#%#//scriptlet(".len())
-    } else {
-        return None;
-    };
-    if !line.ends_with(')') {
-        return None;
-    }
-    let domains = line[..sep_idx].trim();
-    if domains.is_empty() {
+fn normalize_scriptlet(line: &str) -> Option<String> {
+    let (domains, rule) = line.split_once('#')?;
+    let (sep, args) = [
+        ("%#//scriptlet(", "##"),
+        ("@%#//scriptlet(", "#@#"),
+        ("#+js(", "##"),
+        ("@#+js(", "#@#"),
+    ].into_iter().find_map(|(prefix, sep)| Some((sep, rule.strip_prefix(prefix)?)))?;
+    let raw = args.strip_suffix(')')?;
+    if domains.is_empty() || raw.trim().is_empty() {
         return None;
     }
-    let raw_args = &line[sep_idx + marker_len..line.len() - 1];
-    let parsed_args = split_scriptlet_quoted_args(raw_args)?;
-    if parsed_args.is_empty() {
-        return None;
-    }
-    let joined = parsed_args
-        .into_iter()
-        .map(|a| a.replace(',', "\\,"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let sep = if is_exception { "#@#" } else { "##" };
+    // Exceptions match the literal argument string. Normalize both dialects,
+    // preserving regex escapes, embedded commas and empty positional arguments.
+    let mut args = split_scriptlet_quoted_args(raw)?;
+    let name = crate::engine::resources::canonical_scriptlet(args.first()?);
+    args[0] = name.to_owned();
+    let joined = args.iter().map(|arg| {
+        if arg.trim() == arg && !arg.starts_with(['\'', '"', '`']) {
+            arg.replace(',', "\\,")
+        } else {
+            format!("'{arg}'")
+        }
+    }).collect::<Vec<_>>().join(", ");
     Some(format!("{domains}{sep}+js({joined})"))
 }
 
 fn split_scriptlet_quoted_args(raw: &str) -> Option<Vec<String>> {
     let mut args = Vec::new();
-    let bytes = raw.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
-            i += 1;
+    let mut chars = raw.chars().peekable();
+    loop {
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
         }
-        if i >= bytes.len() {
-            break;
+        let quote = chars.peek().copied().filter(|c| matches!(c, '\'' | '"' | '`'));
+        if quote.is_some() {
+            chars.next();
         }
-        let q = bytes[i];
-        if q == b'\'' || q == b'"' {
-            i += 1;
-            let mut cur = String::new();
-            let rest = &raw[i..];
-            let mut chars = rest.char_indices().peekable();
-            let mut closed = false;
-            while let Some((off, ch)) = chars.next() {
-                if ch == '\\' {
-                    if let Some((_, next_ch)) = chars.next() {
-                        cur.push(next_ch);
-                    }
-                } else if ch == q as char {
-                    i += off + ch.len_utf8();
-                    closed = true;
-                    break;
-                } else {
-                    cur.push(ch);
-                }
+        let mut arg = String::new();
+        while let Some(&ch) = chars.peek() {
+            if Some(ch) == quote || (quote.is_none() && ch == ',') {
+                break;
             }
-            if !closed {
+            chars.next();
+            if ch == '\\' {
+                let next = chars.next()?;
+                if next != ',' {
+                    arg.push(ch);
+                }
+                arg.push(next);
+            } else {
+                arg.push(ch);
+            }
+        }
+        if quote.is_some() {
+            if chars.next() != quote {
                 return None;
             }
-            args.push(cur);
+            while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                chars.next();
+            }
         } else {
-            let start = i;
-            while i < bytes.len() && bytes[i] != b',' {
-                i += 1;
-            }
-            let val = raw[start..i].trim();
-            if !val.is_empty() {
-                args.push(val.to_string());
-            }
+            arg.truncate(arg.trim_end().len());
+        }
+        args.push(arg);
+        match chars.next() {
+            Some(',') => (),
+            None => return Some(args),
+            _ => return None,
         }
     }
-    Some(args)
 }
 
 fn collect_domain_cosmetics(text: &str, out: &mut Vec<(Vec<String>, String, bool)>) {
     for raw in text.lines() {
         let line = raw.trim();
-        if line.is_empty() || line.starts_with('!') {
+        if line.is_empty() || line.starts_with('!') || line.contains("#+js(") {
             continue;
         }
         if let Some(idx) = line.find("#@#") {
@@ -836,5 +831,111 @@ mod tests {
         assert!(!pc.extra_css.contains("__adgodFlag"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod player_tests {
+    use super::*;
+    use crate::engine::html_injector::inject_into_html;
+    use hyper::header::{HeaderMap, HeaderValue, CONTENT_TYPE};
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn scriptlet_alias_exceptions() {
+        let rules = r#"example.org#%#//scriptlet('set-constant', 'x.y', 'undefined')
+sub.example.org#@#+js(set.js,x.y,undefined)
+example.org##+js(aopr, probe)
+sub.example.org#@%#//scriptlet('abort-on-property-read', 'probe')
+unsafe.org##+js(trusted-set-constant, foo, true)"#;
+        let mut filters = FilterSet::new(true);
+        filters.add_filter_list(
+            preprocess_filter_list(rules, &mut vec![], &mut vec![]),
+            ParseOptions::default(),
+        );
+        let mut engine = adblock::Engine::new_with_filter_set(filters);
+        engine.use_resources(builtin_resources());
+        let js = |url| engine.url_cosmetic_resources(url).injected_script;
+        assert!(js("https://example.org/").contains("x.y"));
+        assert!(js("https://example.org/").contains("probe"));
+        assert!(js("https://sub.example.org/").is_empty());
+        assert!(js("https://unsafe.org/").is_empty());
+        assert!(js("https://unrelated.org/").is_empty());
+    }
+
+    #[test]
+    fn scriptlets_precede_player_without_explicit_head() {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/html"));
+        let (out, injected, _) = inject_into_html(
+            &mut headers,
+            b"<!doctype html><html><body><header></header><script>startPlayer()</script></body></html>".to_vec(),
+            &[],
+            "",
+            &[("Scriptlets", "installHooks()")],
+            &[],
+            &[],
+        );
+        assert!(injected);
+        let page = String::from_utf8(out).unwrap();
+        assert!(page.find("installHooks").unwrap() < page.find("startPlayer").unwrap());
+    }
+
+    #[test]
+    fn youtube_scriptlets_before_player() {
+        let mut settings = AppSettings::default();
+        let dir = std::env::var_os("ADGOD_TEST_FILTER_DIR").map(std::path::PathBuf::from);
+        let manager = match dir {
+            Some(dir) => {
+                settings
+                    .ad_blocker
+                    .subscriptions
+                    .retain(|sub| sub.builtin || sub.id == "adguard-base");
+                AdblockManager::new(&settings, &dir)
+            }
+            None => AdblockManager::new_fast(&settings),
+        };
+        let js = manager
+            .get_page_cosmetics("https://www.youtube.com/watch?v=test", "www.youtube.com")
+            .injected_scriptlets;
+        assert!(js.contains("ytInitialPlayerResponse"));
+        assert!(js.contains("json-prune-xhr-response"));
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/html"));
+        let html =
+            br#"<!doctype html><html><HEAD lang="en"><script>startPlayer()</script></HEAD></html>"#;
+        let (out, injected, _) = inject_into_html(
+            &mut headers,
+            html.to_vec(),
+            &[],
+            "",
+            &[("Scriptlets", &js)],
+            &[],
+            &[],
+        );
+        assert!(injected);
+        let page = String::from_utf8(out).unwrap();
+        let start = page.find("data-script-name=\"Scriptlets\">").unwrap();
+        assert!(start < page.find("startPlayer").unwrap());
+        let code = page[start..]
+            .split_once('>')
+            .unwrap()
+            .1
+            .split_once("</script>")
+            .unwrap()
+            .0;
+        let mut child = Command::new("node")
+            .arg("tests/player.cjs")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(code.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
     }
 }

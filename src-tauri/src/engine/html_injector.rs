@@ -241,13 +241,15 @@ pub fn inject_into_html(
     let mut updated = html;
     if !head_snippet.is_empty() {
         let lower = updated.to_ascii_lowercase();
-        if let Some(pos) = lower.find("<head").and_then(|s| lower[s..].find('>').map(|o| s + o + 1)) {
-            let mut s = String::with_capacity(updated.len() + head_snippet.len());
-            s.push_str(&updated[..pos]);
-            s.push('\n');
-            s.push_str(&head_snippet);
-            s.push_str(&updated[pos..]);
-            updated = s;
+        // HTML may omit <head>. Never defer scriptlets until after the player.
+        let first_script = lower.find("<script");
+        let before_script = &lower[..first_script.unwrap_or(lower.len())];
+        let head_end = before_script.match_indices("<head")
+            .find(|(idx, _)| before_script.as_bytes().get(idx + 5)
+                .is_some_and(|c| c.is_ascii_whitespace() || *c == b'>'))
+            .and_then(|(idx, _)| before_script[idx..].find('>').map(|offset| idx + offset + 1));
+        if let Some(pos) = head_end.or(first_script) {
+            updated.insert_str(pos, &head_snippet);
         } else {
             snippet.insert_str(0, &head_snippet);
         }

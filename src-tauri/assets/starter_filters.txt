@@ -326,3 +326,10 @@ pan.huang1111.cn##meta#cloudreve-vignette-original
 pan.huang1111.cn$$script[data-cloudreve-ad-script]
 pan.huang1111.cn$$script[data-zone]
 pan.huang1111.cn$$meta[id="cloudreve-vignette-original"]
+
+! YouTube player metadata (initial navigation and subsequent player requests)
+youtubekids.com,youtube-nocookie.com,youtube.com#%#//scriptlet('set-constant', 'ytInitialPlayerResponse.adPlacements', 'undefined')
+youtubekids.com,youtube-nocookie.com,youtube.com#%#//scriptlet('set-constant', 'ytInitialPlayerResponse.playerAds', 'undefined')
+youtubekids.com,youtube-nocookie.com,youtube.com#%#//scriptlet('set-constant', 'ytInitialPlayerResponse.adSlots', 'undefined')
+youtubekids.com,youtube-nocookie.com,youtube.com#%#//scriptlet('json-prune-fetch-response', 'playerResponse.adPlacements playerResponse.playerAds playerResponse.adSlots adPlacements playerAds adSlots', '', '/\/youtubei\/v1\/player(?:\?|$)/')
+youtubekids.com,youtube-nocookie.com,youtube.com#%#//scriptlet('json-prune-xhr-response', 'playerResponse.adPlacements playerResponse.playerAds playerResponse.adSlots adPlacements playerAds adSlots', '', '/\/youtubei\/v1\/player(?:\?|$)/')

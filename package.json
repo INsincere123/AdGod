@@ -23,6 +23,7 @@
     "react-dom": "^19.0.0"
   },
   "devDependencies": {
+    "@adguard/scriptlets": "3.0.1",
     "@tauri-apps/cli": "^2.2.0",
     "@types/chrome": "^0.3.10",
     "@types/react": "^19.0.0",

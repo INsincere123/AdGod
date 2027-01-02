@@ -1,6 +1,7 @@
 use adblock::resources::{MimeType, PermissionMask, Resource, ResourceType};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
+use std::sync::LazyLock;
 
 const TRANSPARENT_GIF_1X1: &[u8] = &[
     0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00,
@@ -66,7 +67,7 @@ pub fn decode_redirect_data_uri(uri: &str) -> Option<(String, Vec<u8>)> {
     Some((mime.to_string(), bytes))
 }
 
-pub fn builtin_resources() -> Vec<Resource> {
+fn upstream_resources() -> Vec<Resource> {
     vec![
         // ---------------- $redirect stub resources ----------------
         mime_text("noopjs", &["noop.js", "empty", "blank-js"], MimeType::ApplicationJavascript, "(function(){})();"),
@@ -214,45 +215,6 @@ pub fn builtin_resources() -> Vec<Resource> {
         ),
 
         // ---------------- Scriptlets (##+js(...) / #%#//scriptlet(...)) ----------------
-        scriptlet(
-            "set-constant",
-            &["set", "set.js", "set-constant.js"],
-            r#"(function(){
-  var chain = '{{1}}';
-  var rawVal = '{{2}}';
-  if (!chain || chain === '{{1}}') return;
-  var value;
-  if (rawVal === 'true') value = true;
-  else if (rawVal === 'false') value = false;
-  else if (rawVal === 'undefined' || rawVal === '{{2}}') value = undefined;
-  else if (rawVal === 'null') value = null;
-  else if (rawVal === 'emptyObj') value = {};
-  else if (rawVal === 'emptyArr') value = [];
-  else if (rawVal === 'noopFunc') value = function() {};
-  else if (rawVal === 'trueFunc') value = function() { return true; };
-  else if (rawVal === 'falseFunc') value = function() { return false; };
-  else if (rawVal === '0') value = 0;
-  else if (rawVal === '1') value = 1;
-  else if (rawVal === '-1') value = -1;
-  else if (rawVal === "''") value = '';
-  else if (/^-?\d+(\.\d+)?$/.test(rawVal)) value = Number(rawVal);
-  else value = rawVal;
-  var parts = chain.split('.');
-  var cur = window;
-  for (var i = 0; i < parts.length - 1; i++) {
-    if (cur[parts[i]] === undefined || cur[parts[i]] === null) cur[parts[i]] = {};
-    cur = cur[parts[i]];
-  }
-  var leaf = parts[parts.length - 1];
-  try {
-    Object.defineProperty(cur, leaf, {
-      configurable: true,
-      get: function() { return value; },
-      set: function() {}
-    });
-  } catch (e) { try { cur[leaf] = value; } catch (e2) {} }
-})();"#,
-        ),
         scriptlet(
             "abort-on-property-read",
             &["aopr", "aopr.js", "abort-on-property-read.js"],
@@ -561,7 +523,7 @@ pub fn builtin_resources() -> Vec<Resource> {
         ),
         scriptlet(
             "noeval-if",
-            &["prevent-eval-if", "noeval-silent", "noeval"],
+            &["prevent-eval-if", "noeval-silent"],
             r#"(function(){
   var pat = '{{1}}';
   if (pat === '{{1}}') pat = '';
@@ -607,6 +569,110 @@ pub fn builtin_resources() -> Vec<Resource> {
 })();"#,
         ),
     ]
+}
+
+#[derive(serde::Deserialize)]
+struct Library {
+    scriptlets: Vec<Scriptlet>,
+}
+
+#[derive(serde::Deserialize)]
+struct Scriptlet {
+    names: Vec<String>,
+    scriptlet: String,
+}
+
+// Only packaged code is executable. Subscriptions supply domains and arguments,
+// never JS bodies or privileged (trusted-*) implementations.
+fn official_resources() -> Vec<Resource> {
+    let library: Library = serde_json::from_str(include_str!(
+        "../../../node_modules/@adguard/scriptlets/dist/scriptlets.corelibs.json"
+    ))
+    .expect("invalid @adguard/scriptlets distribution");
+    library.scriptlets.into_iter().enumerate().filter_map(|(id, entry)| {
+        let name = entry.names.first()?;
+        if name.starts_with("trusted-") { return None; }
+        let js = format!(
+            r#"function adgodScriptlet{id}(...args) {{
+const source = {{name:{}, args, verbose:false, domainName:location.hostname, engine:"corelibs", uniqueId:"adgod-"}};
+({}).call(window, source, args);
+}}"#, serde_json::to_string(name).unwrap(), entry.scriptlet);
+        let mut names = entry.names.iter().map(|s| format!("{}.js", s.trim_end_matches(".js"))).collect::<Vec<_>>();
+        let primary = names.remove(0);
+        names.sort();
+        names.dedup();
+        names.retain(|s| s != &primary);
+        Some(Resource {
+            name: primary, aliases:names, kind:ResourceType::Template,
+            content: BASE64_STANDARD.encode(js), dependencies:vec![], permission:Default::default(),
+        })
+    }).collect()
+}
+
+// adblock-rust looks up “name.js” but compares exceptions before lookup.
+// Merge aliases once, giving native templates precedence over library fallbacks.
+static BUILTINS: LazyLock<Vec<Resource>> = LazyLock::new(|| {
+    let mut list = upstream_resources();
+    let mut names = std::collections::HashMap::new();
+    for (idx, res) in list.iter_mut().enumerate() {
+        if !matches!(res.kind, ResourceType::Template) {
+            continue;
+        }
+        res.name.push_str(".js");
+        for alias in &mut res.aliases {
+            if !alias.ends_with(".js") {
+                alias.push_str(".js");
+            }
+        }
+        res.aliases.sort();
+        res.aliases.dedup();
+        res.aliases.retain(|n| n != &res.name);
+        for name in std::iter::once(&res.name).chain(&res.aliases) {
+            names.insert(name.clone(), idx);
+        }
+    }
+    // Redirect stubs (notably nofab.js) share the resource namespace.
+    let reserved: std::collections::HashSet<_> = list.iter()
+        .filter(|r| !matches!(r.kind, ResourceType::Template))
+        .flat_map(|r| std::iter::once(&r.name).chain(&r.aliases).cloned())
+        .collect();
+    for mut official in official_resources() {
+        if reserved.contains(&official.name) {
+            continue;
+        }
+        official.aliases.retain(|alias| !reserved.contains(alias) && !names.contains_key(alias));
+        if let Some(&idx) = names.get(&official.name) {
+            let res = &mut list[idx];
+            for alias in &official.aliases {
+                res.aliases.push(alias.clone());
+                names.insert(alias.clone(), idx);
+            }
+        } else {
+            list.push(official);
+        }
+    }
+    list
+});
+
+pub fn builtin_resources() -> Vec<Resource> {
+    BUILTINS.clone()
+}
+
+pub(super) fn canonical_scriptlet(name: &str) -> &str {
+    static NAMES: LazyLock<std::collections::HashMap<&str, &str>> = LazyLock::new(|| {
+        let mut names = std::collections::HashMap::new();
+        for res in BUILTINS.iter().filter(|r| matches!(r.kind, ResourceType::Template)) {
+            for alias in std::iter::once(&res.name).chain(&res.aliases) {
+                names.insert(
+                    alias.trim_end_matches(".js"),
+                    res.name.trim_end_matches(".js"),
+                );
+            }
+        }
+        names
+    });
+    let key = name.strip_suffix(".js").unwrap_or(name);
+    NAMES.get(key).copied().unwrap_or(name)
 }
 
 #[cfg(test)]
